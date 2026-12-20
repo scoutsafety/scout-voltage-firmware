@@ -1,0 +1,179 @@
+diff --git a/SConscript b/SConscript
+index 91dfde0..bfc66b2 100644
+--- a/SConscript
++++ b/SConscript
+@@ -9,6 +9,16 @@ BUILDER = "DEV"
+ 
+ common_flags = []
+ 
++# Scout: the bootstub also takes Scout's key
++# (board/crypto/certs/scout.pub), and the application sleeps with the SoM off.
++# Always a release build: a debug bootstub would also take comma's public debug key.
++SCOUT = os.getenv("SCOUT") is not None
++if SCOUT:
++  assert os.getenv("RELEASE"), "a Scout build is always a release build (RELEASE=1)"
++  assert os.path.exists(File("./board/crypto/certs/scout.pub").srcnode().abspath), "no board/crypto/certs/scout.pub"
++  BUILDER = "SCOUT"
++  common_flags += ["-DSCOUT"]
++
+ if os.getenv("RELEASE"):
+   BUILD_TYPE = "RELEASE"
+   cert_fn = os.getenv("CERT")
+@@ -23,6 +33,8 @@ def objcopy(source, target, env, for_signature):
+     return '$OBJCOPY -O binary %s %s' % (source[0], target[0])
+ 
+ def get_version(builder, build_type):
++  if os.getenv("SCOUT_VERSION"):
++    return f"{builder}-{os.getenv('SCOUT_VERSION')}-{build_type}"
+   try:
+     git = subprocess.check_output(["git", "rev-parse", "--short=8", "HEAD"], encoding='utf8').strip()
+   except subprocess.CalledProcessError:
+@@ -152,7 +164,7 @@ with open("board/obj/gitversion.h", "w") as f:
+ with open("board/obj/version", "w") as f:
+   f.write(f'{get_version(BUILDER, BUILD_TYPE)}')
+ 
+-certs = [get_key_header(n) for n in ["debug", "release"]]
++certs = [get_key_header(n) for n in (["debug", "release"] + (["scout"] if SCOUT else []))]
+ with open("board/obj/cert.h", "w") as f:
+   f.write("#pragma once\n\n")
+   for cert in certs:
+diff --git a/board/bootstub.c b/board/bootstub.c
+index fa5d454..b299a45 100644
+--- a/board/bootstub.c
++++ b/board/bootstub.c
+@@ -68,6 +68,13 @@ int main(void) {
+     goto good;
+   }
+ 
++#ifdef SCOUT
++  // Scout's key: the only change to comma's bootstub
++  if (RSA_verify(&scout_rsa_key, ((void*)&_app_start[0]) + len, RSANUMBYTES, digest, SHA_DIGEST_SIZE)) {
++    goto good;
++  }
++#endif
++
+   // allow debug if built from source
+ #ifdef ALLOW_DEBUG
+   if (RSA_verify(&debug_rsa_key, ((void*)&_app_start[0]) + len, RSANUMBYTES, digest, SHA_DIGEST_SIZE)) {
+diff --git a/board/main.c b/board/main.c
+index 9bff405..d5bbe9d 100644
+--- a/board/main.c
++++ b/board/main.c
+@@ -20,6 +20,10 @@
+ 
+ #include "board/sys/power_saving.h"
+ 
++#ifdef SCOUT
++#include "board/scout/sleep.h"
++#endif
++
+ #include "board/obj/gitversion.h"
+ 
+ #include "board/can_comms.h"
+@@ -137,6 +141,9 @@ static void tick_handler(void) {
+     fan_tick();
+     harness_tick();
+     simple_watchdog_kick();
++    #ifdef SCOUT
++    scout_tick_8hz();
++    #endif
+     sound_tick();
+ 
+     if (relay_malfunction_prev != safety.relay_malfunction) {
+@@ -178,6 +185,9 @@ static void tick_handler(void) {
+       // tick drivers at 1Hz
+       bool started = harness_check_ignition() || ignition_can;
+       bootkick_tick(started, recent_heartbeat);
++      #ifdef SCOUT
++      scout_tick_1hz(started, heartbeat_counter);
++      #endif
+ 
+       // increase heartbeat counter and cap it at the uint32 limit
+       if (heartbeat_counter < UINT32_MAX) {
+@@ -292,6 +302,10 @@ int main(void) {
+   led_set(LED_GREEN, true);
+   adc_init(ADC1);
+   dts_init();
++  #ifdef SCOUT
++  // reads the reset flags, so before they're cleared below
++  scout_boot_init();
++  #endif
+ 
+   // print hello
+   print("\n\n\n************************ MAIN START ************************\n");
+@@ -363,6 +377,10 @@ int main(void) {
+ 
+   // LED should keep on blinking all the time
+   while (true) {
++    #ifdef SCOUT
++    // a crank to measure, or sleep with the SoM off (never returns)
++    scout_main_poll();
++    #endif
+     #ifdef ALLOW_DEBUG
+     if (stop_mode_requested) {
+       enter_stop_mode();
+@@ -387,11 +405,14 @@ int main(void) {
+         delay((MAX_LED_FADE - fade) >> 4);
+       }
+     } else {
++      #ifndef SCOUT
++      // Scout: board/scout/sleep.h sleeps instead, on both boards, and wakes on the voltage
+       if ((hw_type == HW_TYPE_CUATRO) && !current_board->read_som_gpio()) {
+         assert_fatal(safety_setup.current_safety_mode == SAFETY_SILENT, "Error: Entering low power mode while not in SAFETY_SILENT. Hanging\n");
+         enter_stop_mode(); // deep sleep, wakes on CAN or SBU activity
+         assert_fatal(false, "Error: enter_stop_mode returned after system reset. Hanging\n");
+       }
++      #endif
+       // cppcheck-suppress misra-c2012-17.3 ; CMSIS __WFI macro expands to inline asm
+       __WFI();
+       SCB->SCR &= ~SCB_SCR_SLEEPDEEP_Msk;
+diff --git a/board/main_comms.h b/board/main_comms.h
+index e7471fb..f0207a9 100644
+--- a/board/main_comms.h
++++ b/board/main_comms.h
+@@ -72,11 +72,27 @@ static void __attribute__((noinline)) stack_guard_hit(void) {
+ }
+ #endif
+ 
++#ifdef SCOUT
++#include "board/scout/comms.h"
++#endif
++
+ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
+   unsigned int resp_len = 0;
+   uint32_t time;
+ 
+   switch (req->request) {
++    #ifdef SCOUT
++    // **** 0x70 to 0x76: Scout sleep (board/scout/comms.h)
++    case SCOUT_REQ_SET:
++    case SCOUT_REQ_ARM:
++    case SCOUT_REQ_DISARM:
++    case SCOUT_REQ_STATUS:
++    case SCOUT_REQ_READINGS:
++    case SCOUT_REQ_BOOT_OK:
++    case SCOUT_REQ_INFO:
++      resp_len = (unsigned int)scout_control(req, resp);
++      break;
++    #endif
+     // **** 0xa8: get microsecond timer
+     case 0xa8:
+       time = microsecond_timer_get();
+diff --git a/board/sys/power_saving.h b/board/sys/power_saving.h
+index 4d425c1..6d65b9f 100644
+--- a/board/sys/power_saving.h
++++ b/board/sys/power_saving.h
+@@ -54,6 +54,8 @@ void set_power_save_state(bool enable) {
+   }
+ }
+ 
++#ifndef SCOUT
++// Scout: replaced by board/scout/sleep.h, which also wakes on the input voltage
+ static void enter_stop_mode(void) {
+   // the SPI CS interrupt shares an IRQ with the FDCAN3 RX wakeup line, and doesn't clear its pending bit
+   nvic_disable(EXTI15_10_IRQn);
+@@ -161,3 +163,4 @@ static void enter_stop_mode(void) {
+ 
+   NVIC_SystemReset();
+ }
++#endif
